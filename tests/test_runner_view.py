@@ -190,6 +190,39 @@ class RunnerViewTest(unittest.TestCase):
         self.assertTrue(data._kick.is_set())
 
 
+
+class AllRunnersTest(unittest.TestCase):
+    def test_rows_merge_api_jobs_and_local_units(self):
+        now = dt.datetime(2026, 11, 12, 20, tzinfo=dt.timezone.utc)
+        v = {'runners': [{'name': 'dell-fast', 'status': 'online', 'busy': True, 'since': now-dt.timedelta(minutes=5)},
+                         {'name': 'wintest-light-ci', 'status': None, 'busy': False, 'last': now-dt.timedelta(hours=2)},
+                         {'name': 'testmac-app-ci', 'status': 'offline', 'busy': False,
+                          'offline_since': now-dt.timedelta(minutes=9)}]}
+        loc = {'units': [{'unit': 'actions.runner.example-org-example-repo.dell-light-1.service',
+                          'runner': 'dell-light-1', 'active': 'active', 'current': None, 'last': None},
+                         {'unit': 'actions.runner.example-org-example-repo.dell-light-2.service',
+                          'runner': 'dell-light-2', 'active': 'failed', 'current': None, 'last': None}]}
+        rows = {r[0]: r[1:3] for r in rv.runner_rows(v, loc, now)}
+        self.assertEqual(rows, {'dell-fast': (rv.WARN, 'BUSY 5m'), 'dell-light-1': (rv.OK, 'IDLE'),
+                                'dell-light-2': (rv.BAD, 'DOWN'), 'testmac-app-ci': (rv.BAD, 'OFFLINE 9m'),
+                                'wintest-light-ci': (rv.MUTED, '?')})
+
+    def test_header_counts_every_runner(self):
+        data = Snapshot('idle'); s = data.fixture; now = s['now']; v = view(data)
+        s['v']['runners'] = [{'name': 'a', 'status': 'online', 'busy': True},
+                             {'name': 'b', 'status': 'online', 'busy': True}]
+        self.assertEqual(v.status(*data.snapshot(), now), (rv.WARN, '2 BUSY'))
+        s['v']['runners'][1].update(status='offline', offline_since=now-dt.timedelta(minutes=3))
+        self.assertEqual(v.status(*data.snapshot(), now), (rv.BAD, 'OFFLINE 3m'))
+        s['local']['units'].append({'unit': 'x', 'runner': 'c', 'active': 'failed'})
+        self.assertEqual(v.status(*data.snapshot(), now), (rv.BAD, 'SERVICE DOWN'))
+
+    def test_list_view_renders(self):
+        data = Snapshot('idle')
+        data.fixture['v']['runners'] = [{'name': f'runner-{i}', 'status': 'online', 'busy': False} for i in range(14)]
+        frame = rv.RunnersListView(data).render(now=data.fixture['now'])
+        self.assertEqual(frame.shape, (240, 320, 3))
+
 if __name__ == '__main__':
     if '--render' in sys.argv:
         render_all()

@@ -232,6 +232,11 @@ class RunnerData:
             if runner.get("status") == "offline":
                 same = previous.get("status") == "offline" and previous.get("name") == runner.get("name")
                 runner["offline_since"] = (previous.get("offline_since") if same else None) or now
+            prev = {r.get("name"): r for r in (self.v or {}).get("runners") or []}
+            for r in v.get("runners") or []:
+                if r.get("status") == "offline":
+                    p = prev.get(r.get("name")) or {}
+                    r["offline_since"] = (p.get("offline_since") if p.get("status") == "offline" else None) or now
             self.v = v
             self.error = st.billing_err or st.jobs_err or st.runners_err or (
                 st.budget_err if st.budget_err != "no org Actions budget found" else None)
@@ -325,11 +330,17 @@ class RunnerView:
         """One status, highest priority first. Offline age is observed age, not outage onset."""
         units = loc.get("units") or []
         api = (v or {}).get("runner_api") or {}
-        if (units and units[0].get("active") != "active") or (loc and not units):
+        runners = (v or {}).get("runners") or []
+        if any(u.get("active") != "active" for u in units) or (loc and not units):
             return BAD, "SERVICE DOWN"
-        if api.get("status") == "offline":
-            self._offline_since = _utc(api.get("offline_since")) or self._offline_since or now
-            return BAD, "OFFLINE " + _ago((now - self._offline_since).total_seconds())
+        offline = [r for r in runners if r.get("status") == "offline"]
+        if not runners and api.get("status") == "offline":
+            offline = [api]
+        if offline:
+            first = min((_utc(r.get("offline_since")) for r in offline if r.get("offline_since")), default=None)
+            self._offline_since = first or self._offline_since or now
+            word = f"{len(offline)} OFFLINE" if len(offline) > 1 else "OFFLINE"
+            return BAD, word + " " + _ago((now - self._offline_since).total_seconds())
         self._offline_since = None
         age = max(0, (now - _utc(updated)).total_seconds()) if updated else None
         backfill = (v or {}).get("backfill", (0, 0))
@@ -350,8 +361,13 @@ class RunnerView:
         waiting = q.get("self_over_10m", 0)
         if waiting:
             return WARN, f"{waiting} WAITING"
-        cur = loc.get("current")
-        if cur or api.get("busy"):
+        busy = {r["name"] for r in runners if r.get("busy")} | {
+            u.get("runner") for u in units if u.get("current")}
+        busy.discard(None)
+        if len(busy) > 1:
+            return WARN, f"{len(busy)} BUSY"
+        cur = loc.get("current") or next((u["current"] for u in units if u.get("current")), None)
+        if cur or api.get("busy") or busy:
             since = _utc((cur or {}).get("since"))
             if since is None:
                 since = next((_utc(r.get("ts")) for r in v.get("recent", [])
@@ -496,3 +512,99 @@ def _fit(d, text, font, width):
     while text and d.textlength(text + "...", font=font) > width:
         text = text[:-1]
     return text + "..."
+
+
+def runner_rows(v, loc, now):
+    """One row per runner: GitHub's list, job history, and this machine's services merged by name.
+    Returns [(name, colour, word, detail)] sorted by name."""
+    rows = {}
+    for r in (v or {}).get("runners") or []:
+        rows[r["name"]] = dict(r)
+    for u in loc.get("units") or []:
+        name = u.get("runner")
+        if not name:
+            continue
+        e = rows.setdefault(name, {"name": name, "status": None, "busy": False, "last": None, "since": None})
+        e["unit_active"] = u.get("active")
+        if u.get("current"):
+            e["busy"], e["since"] = True, (u["current"].get("since") or e.get("since"))
+        if u.get("last") and u["last"].get("at"):
+            e["last"] = max(filter(None, [_utc(e.get("last")), _utc(u["last"]["at"])]))
+    out = []
+    for name in sorted(rows):
+        e = rows[name]
+        last = _utc(e.get("last"))
+        detail = ("last job " + _ago((now - last).total_seconds()) + " ago") if last else ""
+        if e.get("unit_active") not in (None, "active"):
+            out.append((name, BAD, "DOWN", "service " + str(e["unit_active"])))
+        elif e.get("status") == "offline":
+            since = _utc(e.get("offline_since"))
+            out.append((name, BAD, "OFFLINE" + (" " + _ago((now - since).total_seconds()) if since else ""), detail))
+        elif e.get("busy"):
+            since = _utc(e.get("since"))
+            out.append((name, WARN, "BUSY" + (" " + _ago((now - since).total_seconds()) if since else ""), detail))
+        elif e.get("status") == "online" or e.get("unit_active") == "active":
+            out.append((name, OK, "IDLE", detail))
+        else:
+            out.append((name, MUTED, "?", detail or "not listed by GitHub"))
+    return out
+
+
+class RunnersListView:
+    """Every runner, one line each: dot, name, state, last job age."""
+
+    def __init__(self, data: RunnerData):
+        self.data = data
+        self.f_big = _ttf(18, bold=True)
+        self.f_b = _ttf(13, bold=True)
+        self.f_s = _ttf(12)
+        self.f_b_small = _ttf(11, bold=True)
+        self.f_s_small = _ttf(10)
+
+    def render(self, now=None) -> np.ndarray:
+        v, loc, err, updated = self.data.snapshot()
+        now = _utc(now) or dt.datetime.now(dt.timezone.utc)
+        img = Image.new("RGB", (W, H), BG)
+        d = ImageDraw.Draw(img)
+        rows = runner_rows(v, loc, now)
+        d.text((8, 4), "Runners", font=self.f_big, fill=INK)
+        age = (_ago((now - _utc(updated)).total_seconds()) + " ago") if updated else "—"
+        d.text((W - 8 - d.textlength(age, font=self.f_s), 8), age, font=self.f_s, fill=age_color(updated, now))
+        d.line([0, 30, W, 30], fill=GRID)
+        if not rows:
+            d.text((8, 40), "no runners found", font=self.f_s, fill=MUTED)
+        top, bottom = 34, H - (16 if err else 2)
+        n = max(1, len(rows))
+        cols = 1 if (bottom - top) // n >= 13 else 2      # two columns once rows would drop below 13px
+        per_col = -(-n // cols)
+        step = max(13, min(22, (bottom - top) // per_col))
+        per_col = min(per_col, (bottom - top) // step)
+        fit = cols * per_col
+        shown = rows if len(rows) <= fit else rows[:fit - 1]
+        f_b, f_s = (self.f_b, self.f_s) if step >= 16 else (self.f_b_small, self.f_s_small)
+        dot = 10 if step >= 16 else 8
+        col_w = W // cols
+        for i, (name, color, word, detail) in enumerate(shown):
+            x0, y = (i // per_col) * col_w, top + (i % per_col) * step
+            ty = y + max(0, (step - 15) // 2)
+            dy = y + (step - dot) // 2
+            d.ellipse([x0 + 8, dy, x0 + 8 + dot, dy + dot], fill=color)
+            if cols > 1:                                   # no room for the last-job detail
+                word = word.split()[0]
+            wx = x0 + col_w - 6 - d.textlength(word, font=f_b)
+            d.text((wx, ty), word, font=f_b, fill=color)
+            nx0 = x0 + 12 + dot
+            nm = _fit(d, name, f_b, wx - 6 - nx0)
+            d.text((nx0, ty), nm, font=f_b, fill=INK)
+            if cols == 1 and detail:
+                nx = nx0 + d.textlength(nm, font=f_b) + 10
+                dx = wx - 10 - d.textlength(detail, font=f_s)
+                if dx >= nx:
+                    d.text((dx, ty + 1), detail, font=f_s, fill=MUTED)
+        if len(shown) < len(rows):
+            i = len(shown)
+            x0, y = (i // per_col) * col_w, top + (i % per_col) * step
+            d.text((x0 + 20, y), f"+{len(rows) - len(shown)} more", font=self.f_s_small, fill=MUTED)
+        if err:
+            d.text((8, H - 16), _fit(d, err, self.f_s, W - 16), font=self.f_s, fill=MUTED)
+        return np.asarray(img).copy()

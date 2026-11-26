@@ -19,7 +19,7 @@ from .device import Badge, Disconnected
 log = logging.getLogger("dc32.daemon")
 
 MODES = ["follow", "pinned", "desktop"]
-ENGINEERING_SCREENS = ["view_runner"]   # Engineering mgmt: D-pad left/right order; add later views here
+ENGINEERING_SCREENS = ["view_runner", "view_runners"]   # Engineering mgmt: D-pad left/right order; add later views here
 def E_black_frame(d):
     """Full black frame (sleep): encoded like any other frame so the badge clears to it."""
     import numpy as np
@@ -491,6 +491,8 @@ class Daemon:
             self.open_favorite(self.cfg.get("dashboard_favorite", "GitHub Runner Dashboard"))
         elif name == "home_menu":
             self.open_home()
+        elif name == "view_runners":
+            self.set_view("runners")
         elif name in ("view_runner", "toggle_runner"):
             self.set_view("mirror" if (name == "toggle_runner" and self.view == "runner") else "runner")
         elif name == "leds_identify":      # light LED 0..8 in turn and show its index (confirms attention_leds)
@@ -662,7 +664,7 @@ class Daemon:
             self.info_until = time.time() + 4
         elif name == "refresh":
             self.force_refresh()
-            if self.view == "runner" and self.runner:
+            if self.view in ("runner", "runners") and self.runner:
                 self.runner.data.refresh_now()   # B-hold on the runner view: fetch GitHub now
                 self.say("Updating runner data")
             else:
@@ -679,6 +681,9 @@ class Daemon:
             self.say("microSD: " + ("read/write" if self.cfg["sd_writable"] else "read-only"))
         elif name == "wake":
             self.wake("command")
+        elif name == "reboot":             # `dc32host ctl reboot`: soft-reset the badge (remote recovery)
+            log.info("rebooting the badge")
+            self.send(P.reboot(bootsel=False))
         elif name == "bootsel":            # for tools/badgetool.py flash while the daemon owns USB
             log.info("rebooting the badge into BOOTSEL")
             self.send(P.reboot(bootsel=True))
@@ -753,10 +758,10 @@ class Daemon:
                                    lambda e: self.ctl_q.put("cmdkey:" + e))
             else:
                 self.be.release_input("cmd")
-        if view == "runner":
+        if view in ("runner", "runners"):
             self._runner()                 # starts the background fetch on first use
         if view not in ("help", "cmd"):
-            self.say({"mirror": "Mirroring screen", "runner": "Runner costs", "paused": "Display paused",
+            self.say({"mirror": "Mirroring screen", "runner": "Runner costs", "runners": "Runners", "paused": "Display paused",
                       "ir": "IR scope", "flipper": "Flipper", "sdr": "Spectrum (SDR)",
                       "bench": "RF bench", "sys": "System monitor", "clock": "Clock",
                       "level": "Level", "identify": "LED identify",
@@ -881,6 +886,20 @@ class Daemon:
             self._runner_img = (time.time(), img)
         return img
 
+    def runners_frame(self):
+        t, img = getattr(self, "_runners_img", (0.0, None))
+        if img is None or time.time() - t > 1.0:
+            try:
+                from .runner_view import RunnersListView
+                if getattr(self, "runners_list", None) is None:
+                    self.runners_list = RunnersListView(self._runner().data)
+                img = self.runners_list.render()
+            except Exception as e:
+                log.warning("runners view failed: %s", e)
+                img = C.placeholder(["Runners view unavailable", str(e)[:44]])
+            self._runners_img = (time.time(), img)
+        return img
+
     def is_dashboard_window(self, wi) -> bool:
         if wi is None or not self.cfg.get("runner_view_for_dashboard", True):
             return False
@@ -901,6 +920,7 @@ class Daemon:
             ]),
             "screens": ("Screens", [
                 ("Engineering mgmt" + on(v == "runner"), "view_runner"),
+                ("Runners" + on(v == "runners"), "view_runners"),
                 ("Machine" + on(v == "mirror"), "badge_terminal"),
             ]),
             "radio": ("Radio & sensors", [
@@ -967,10 +987,11 @@ class Daemon:
         """D-pad left/right walks the current screen group; True if the press was used. A zoomed mirror keeps panning."""
         if ev.button not in ("left", "right") or ev.fn_held:
             return False
-        if self.view == "runner":
+        if self.view in ("runner", "runners"):
             group = ENGINEERING_SCREENS
             if ev.event == "short" and len(group) > 1:
-                self.action(group[(group.index("view_runner") + (1 if ev.button == "right" else -1)) % len(group)])
+                here = group.index("view_" + self.view)
+                self.action(group[(here + (1 if ev.button == "right" else -1)) % len(group)])
             return True
         if self.view == "mirror" and self.vp.zoom == "fit":     # Machine: badge terminal <-> whole PC screen
             if ev.event == "short":
@@ -1146,6 +1167,8 @@ class Daemon:
             return time.time(), C.placeholder(["Display paused", "FN: menu  |  FN > Resume"]), False
         if self.view == "runner":
             return time.time(), self.runner_frame(), False
+        if self.view == "runners":
+            return time.time(), self.runners_frame(), False
         if self.view == "identify":
             from . import attention as A
             idx = A.identify_frame(self._identify, time.time())[1] if self._identify is not None else None
